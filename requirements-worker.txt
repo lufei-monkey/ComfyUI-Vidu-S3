@@ -1,0 +1,7 @@
+# Install CUDA-enabled torch, torchvision, torchaudio in the worker FIRST.
+# Exact reviewed upstream revision (not latest main).
+diffsynth @ git+https://github.com/modelscope/DiffSynth-Studio.git@55cae7ba6f128e283db3ddff9e87bf71896349bf
+huggingface_hub
+sentencepiece
+protobuf
+Pillow

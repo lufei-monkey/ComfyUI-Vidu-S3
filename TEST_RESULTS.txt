@@ -1,0 +1,29 @@
+test_audio_editing_rejected (test_adapter.TestComponents.test_audio_editing_rejected) ... ok
+test_default_paths (test_adapter.TestComponents.test_default_paths) ... ok
+test_missing_override_rejected (test_adapter.TestComponents.test_missing_override_rejected) ... ok
+test_override_paths (test_adapter.TestComponents.test_override_paths) ... ok
+test_refiner_default_and_avatar_audio (test_adapter.TestComponents.test_refiner_default_and_avatar_audio) ... ok
+test_wrong_refiner (test_adapter.TestComponents.test_wrong_refiner) ... ok
+test_audio_mapping (test_adapter.TestMedia.test_audio_mapping) ... ok
+test_avatar (test_adapter.TestMedia.test_avatar) ... ok
+test_latent (test_adapter.TestMedia.test_latent) ... ok
+test_missing_shards (test_adapter.TestMedia.test_missing_shards) ... ok
+test_shape (test_adapter.TestMedia.test_shape) ... ok
+test_variants (test_adapter.TestMedia.test_variants) ... ok
+test_video_auto (test_adapter.TestMedia.test_video_auto) ... ok
+test_video_fps (test_adapter.TestMedia.test_video_fps) ... ok
+test_video_invalid (test_adapter.TestMedia.test_video_invalid) ... ok
+test_avatar_timeline (test_adapter.TestNodes.test_avatar_timeline) ... ok
+test_editing_job (test_adapter.TestNodes.test_editing_job) ... ok
+test_generate_outputs (test_adapter.TestNodes.test_generate_outputs) ... ok
+test_tooltips (test_adapter.TestNodes.test_tooltips) ... ok
+test_transport_weights_only (test_adapter.TestNodes.test_transport_weights_only) ... ok
+test_worker_decode_mismatch (test_adapter.TestNodes.test_worker_decode_mismatch) ... ok
+test_worker_decode_mock (test_adapter.TestNodes.test_worker_decode_mock) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 0.023s
+
+OK
+
+Scope: CPU tests with synthetic tensors and dummy checkpoint files; ComfyUI registration mocked. No actual model weights, CUDA, live ComfyUI, or inference test.

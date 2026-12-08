@@ -1,0 +1,227 @@
+"""ComfyUI adapter: CPU media transport + isolated Vidu worker."""
+import os, sys, time, json, math, uuid, signal, tempfile, subprocess
+from pathlib import Path
+import torch
+import folder_paths
+from .common import (VARIANTS, ATTENTION, FPS, images_cpu, audio_cpu, normalize_video, avatar_duration, check_size, check_latent, model_specs, model_files, component_paths)
+
+ROOT=Path(__file__).resolve().parent
+CATEGORY='Vidu-S3'
+
+def inp(kind,tip,**kwargs): return (kind,{'tooltip':tip,**kwargs})
+def choice(values,tip,default=None): return inp(values,tip,default=default or values[0])
+def integer(default,tip,minimum=0,maximum=100000,step=1): return inp('INT',tip,default=default,min=minimum,max=maximum,step=step)
+def floating(default,tip,minimum=0,maximum=10000,step=.1): return inp('FLOAT',tip,default=default,min=minimum,max=maximum,step=step)
+def boolean(default,tip): return inp('BOOLEAN',tip,default=default)
+def string(default,tip,multiline=False): return inp('STRING',tip,default=default,multiline=multiline)
+MODEL=inp('VIDU_S3_MODEL','连接 Vidu S3 Model Loader；模型配置，不是通用 ComfyUI MODEL。')
+ACCEL=inp('VIDU_S3_ACCEL','连接 Vidu S3 Acceleration；控制独立推理进程的显存及注意力。')
+VIDEO=inp('IMAGE','视频帧批次 [N,H,W,C]，可接 VHS Load Video 的 IMAGE。')
+AUDIO=inp('AUDIO','音频 waveform [1,C,T] + sample_rate，支持 VHS LazyAudioMap。Editing 仅透传音轨；Avatar 用作驱动。')
+REF=inp('IMAGE','参考图批次；Editing 最多2张，Avatar 插件限制最多3张。顺序对应提示词。')
+SOURCE=inp('LATENT','本插件 Video Encode 输出的 48 通道源视频 latent；不是通用 H3/Wan latent。与 video 二选一。')
+GENERATED=inp('LATENT','本插件 Sampler 输出的生成 latent，必须保留 Vidu 元数据及 Avatar 条件。')
+WIDTH=integer(416,'基底生成宽度，16倍数；Refiner 通常输出2倍宽，最终以解码实际宽度为准。',16,2048,16)
+HEIGHT=integer(624,'基底生成高度，16倍数；Refiner 通常输出2倍高，最终以解码实际高度为准。',16,2048,16)
+FRAMES=integer(49,'目标24FPS帧数；Editing 4n+1且至少5；Avatar 12n+1且至少25。0自动从源视频/音频推导。',0,100001)
+SOURCE_FPS=floating(24,'输入原始帧率；按时间轴最近邻重采样到模型原生24FPS，不是补帧。',.01,240,.001)
+SEED=integer(42,'随机种子；固定种子可复用同配置噪声，不保证不同显卡逐位一致。',0,2**64-1)
+PROMPT=string('','编辑指令或数字人动作描述；无需伪造 CFG/steps 参数。',True)
+
+def run_worker(model,accel,operation,**data):
+    py=Path(model['python_executable']).expanduser() if model['python_executable'] else Path(sys.executable)
+    if not py.is_file(): raise FileNotFoundError(f'Worker Python not found: {py}. Install separate env and set python_executable.')
+    if accel['release_comfy_models']:
+        import comfy.model_management as mm
+        mm.unload_all_models(); mm.soft_empty_cache()
+    from comfy.model_management import throw_exception_if_processing_interrupted
+    throw_exception_if_processing_interrupted()
+    logdir=Path(folder_paths.get_output_directory())/'Vidu-S3'/'logs'; logdir.mkdir(parents=True,exist_ok=True)
+    logpath=logdir/(uuid.uuid4().hex+'.log')
+    with tempfile.TemporaryDirectory(prefix='vidu-s3-') as temp:
+        request=Path(temp)/'request.pt'; response=Path(temp)/'response.pt'
+        torch.save({'model':model,'accel':accel,'operation':operation,**data},request)
+        env=os.environ.copy(); env.pop('PYTHONPATH',None); env.pop('PYTHONHOME',None)
+        env['PYTHONUNBUFFERED']='1'; env['DIFFSYNTH_SKIP_DOWNLOAD']='True'
+        if accel['tf32']: env.pop('NVIDIA_TF32_OVERRIDE',None)
+        else: env['NVIDIA_TF32_OVERRIDE']='0'
+        with logpath.open('w',encoding='utf-8') as f:
+            p=subprocess.Popen([str(py),str(ROOT/'worker.py'),str(request),str(response)],cwd=str(ROOT),env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=(os.name=='posix'))
+            try:
+                deadline=time.monotonic()+accel['timeout_seconds']
+                while p.poll() is None:
+                    throw_exception_if_processing_interrupted()
+                    if time.monotonic()>deadline: raise TimeoutError(f'Vidu timeout. Log: {logpath}')
+                    time.sleep(.25)
+                if p.returncode or not response.is_file():
+                    with logpath.open('rb') as lf:
+                        lf.seek(max(0,logpath.stat().st_size-12000)); tail=lf.read().decode('utf-8','replace')
+                    raise RuntimeError(f'Vidu worker exit {p.returncode}; log: {logpath}\n{tail}')
+            finally:
+                if p.poll() is None:
+                    if os.name=='posix': os.killpg(p.pid,signal.SIGTERM)
+                    else: p.terminate()
+                    try: p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        if os.name=='posix': os.killpg(p.pid,signal.SIGKILL)
+                        else: p.kill()
+                        p.wait()
+        return torch.load(response,map_location='cpu',weights_only=True)
+
+class ViduModelLoader:
+    CATEGORY=CATEGORY+'/loaders'; FUNCTION='load'; RETURN_TYPES=('VIDU_S3_MODEL',); RETURN_NAMES=('model',)
+    DESCRIPTION='选择 Vidu-S3 权重和独立 Python 环境；检查本地分片，不自动下载，不改动主环境。'
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required':{'variant':choice(VARIANTS,'主模型与量化格式；Mini Dense，Pro MoE；Pro 使用 DiffSynth Repackage。','editing-mini-int8'),'model_root':string(str(folder_paths.models_dir),'模型根目录，保留 HF repo_id 子目录结构。'),'python_executable':string(os.environ.get('VIDU_S3_PYTHON',''),'独立推理环境 Python 绝对路径；留空使用 ComfyUI Python（不推荐）。'),'gpu_index':integer(0,'当前进程可见 CUDA GPU 索引，受 CUDA_VISIBLE_DEVICES 限制。',0,63)},'optional':{
+            'clip':inp('VIDU_S3_TEXT_ENCODER','连接 Vidu S3 Text Encoder Loader；T5Gemma 权重与 tokenizer 配置；不接则默认加载。'),
+            'vae':inp('VIDU_S3_VIDEO_VAE','连接 Wan2.2 Video VAE 配置；用于源视频与参考图编码。'),
+            'light_vae':inp('VIDU_S3_LIGHT_VAE','连接 Vidu LightVAE 配置；用于最终流式视频解码。'),
+            'audio_vae':inp('VIDU_S3_AUDIO_VAE','仅 Avatar：音频潜空间编码器；Editing 不接。'),
+            'audio_encoder':inp('VIDU_S3_AUDIO_ENCODER','仅 Avatar：wav2vec2 语音特征提取；Editing 不接。'),
+            'refiner':inp('VIDU_S3_REFINER','连接与 Editing/Avatar 对应的 Refiner；不接使用默认量化权重。')}}
+    def load(self,variant,model_root,python_executable,gpu_index,clip=None,vae=None,light_vae=None,audio_vae=None,audio_encoder=None,refiner=None):
+        overrides={k:v for k,v in {'text_encoder':clip,'vae':vae,'light_vae':light_vae,'audio_vae':audio_vae,'wav2vec':audio_encoder,'refiner':refiner}.items() if v is not None}
+        root=str(Path(model_root).expanduser().resolve())
+        component_paths(root,variant,overrides)
+        return ({'variant':variant,'model_root':root,'python_executable':python_executable.strip(),'gpu_index':gpu_index,'components':overrides},)
+
+class _ComponentLoader:
+    CATEGORY=CATEGORY+'/loaders/components'; FUNCTION='load'
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required':{'weights_path':string(str(Path(folder_paths.models_dir)/cls.DEFAULT),'本地权重文件、包含权重分片的目录或文件名 glob；不自动下载。相对路径以主 Loader 的 model_root 为准。')}}
+    def load(self,weights_path):
+        if not weights_path.strip(): raise ValueError('weights_path is required')
+        return ({'role':self.ROLE,'weights':weights_path.strip()},)
+
+class ViduTextEncoderLoader(_ComponentLoader):
+    ROLE='text_encoder'; DEFAULT='google/t5gemma-9b-9b-prefixlm-it'; RETURN_TYPES=('VIDU_S3_TEXT_ENCODER',); RETURN_NAMES=('clip',)
+    DESCRIPTION='T5Gemma-9B-9B 文本编码模型与 tokenizer 路径；专用配置接口，不是普通 CLIP 对象。'
+    @classmethod
+    def INPUT_TYPES(cls):
+        fields=super().INPUT_TYPES(); fields['required']['tokenizer_path']=string('','Tokenizer 目录（含配置与 tokenizer 文件）；留空使用权重所在目录。'); return fields
+    def load(self,weights_path,tokenizer_path):
+        packet=super().load(weights_path)[0]; packet['tokenizer']=tokenizer_path.strip(); return (packet,)
+
+class ViduVideoVAELoader(_ComponentLoader):
+    ROLE='vae'; DEFAULT='Wan-AI/Wan2.2-TI2V-5B/Wan2.2_VAE.pth'; RETURN_TYPES=('VIDU_S3_VIDEO_VAE',); RETURN_NAMES=('vae',)
+    DESCRIPTION='Wan2.2 VAE 模型配置：编码源视频、首帧和参考图；Refiner 也用于重编码衔接帧。'
+
+class ViduLightVAELoader(_ComponentLoader):
+    ROLE='light_vae'; DEFAULT='GensPI/Vidu-S3/lightvae/decoder.safetensors'; RETURN_TYPES=('VIDU_S3_LIGHT_VAE',); RETURN_NAMES=('light_vae',)
+    DESCRIPTION='Vidu-S3 LightVAE 流式解码权重；用于 Refiner 后 latent 转 IMAGE。'
+
+class ViduAudioVAELoader(_ComponentLoader):
+    ROLE='audio_vae'; DEFAULT='GensPI/Vidu-S3/audio_vae/model.safetensors'; RETURN_TYPES=('VIDU_S3_AUDIO_VAE',); RETURN_NAMES=('audio_vae',)
+    DESCRIPTION='仅 Avatar：将驱动音频编码为音频 latent 条件；不是音频生成模型。'
+
+class ViduAudioEncoderLoader(_ComponentLoader):
+    ROLE='wav2vec'; DEFAULT='facebook/wav2vec2-base-960h/model.safetensors'; RETURN_TYPES=('VIDU_S3_AUDIO_ENCODER',); RETURN_NAMES=('audio_encoder',)
+    DESCRIPTION='仅 Avatar：wav2vec2 语音特征提取模型，与 Audio VAE 条件共同驱动人物。'
+
+class ViduRefinerLoader(_ComponentLoader):
+    ROLE='refiner'; DEFAULT=''; RETURN_TYPES=('VIDU_S3_REFINER',); RETURN_NAMES=('refiner',)
+    DESCRIPTION='Vidu-S3 Refiner 权重配置；必须匹配 Editing 或 Avatar。'
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required':{'task':choice(['editing','avatar'],'Refiner 类型，必须与主模型任务一致。'),'weights_path':string('','本地权重目录、文件或 glob；留空使用 model_root/GensPI/Vidu-S3/refiner/<task>/quantized/。')}}
+    def load(self,task,weights_path):
+        path=weights_path.strip() or f'GensPI/Vidu-S3/refiner/{task}/quantized'
+        return ({'role':self.ROLE,'weights':path,'task':task},)
+
+class ViduAcceleration:
+    CATEGORY=CATEGORY+'/loaders'; FUNCTION='configure'; RETURN_TYPES=('VIDU_S3_ACCEL',); RETURN_NAMES=('acceleration',)
+    DESCRIPTION='选择 DiffSynth 注意力后端、显存预算、CPU/Disk 卸载。不能让不支持的显卡运行 Triton。'
+    @classmethod
+    def INPUT_TYPES(cls): return {'required':{'attention':choice(ATTENTION,'auto=PyTorch SDPA（安全默认）；其他后端须预装且 GPU 支持；不静默降级。'),'offload':choice(['auto','disk','cpu','none'],'auto=disk；disk 从磁盘调度权重、cpu 在RAM保存权重、none 全量驻留。'),'vram_limit_gib':floating(0,'权重管理预算 GiB；0 自动依据空闲显存扣除 reserve，不是硬峰值上限。',0,1024,.5),'reserve_gib':floating(6,'从当前空闲显存预留的激活/KV Cache/解码空间 GiB。',0,256,.5),'pin_memory':boolean(True,'CPU/Disk 卸载是否使用锁页内存；内存紧张时关闭。'),'tf32':boolean(False,'独立 worker 中允许 TF32 FP32 matmul；可能改变数值结果。'),'release_comfy_models':boolean(True,'启动 worker 前释放 ComfyUI 已加载模型，避免显存争用，不重启服务。'),'timeout_seconds':integer(7200,'单次后端任务超时秒数，超时或取消时终止 worker。',10,86400)}}
+    def configure(self,**kw): return (kw,)
+
+class ViduVideoEncode:
+    CATEGORY=CATEGORY+'/latent'; FUNCTION='encode'; RETURN_TYPES=('LATENT','INT','FLOAT'); RETURN_NAMES=('source_latent','frame_count','fps')
+    DESCRIPTION='使用 Vidu 对应的 Wan2.2 VAE 编码源视频；仅 Editing。源 latent 可用于多个不同编辑提示词。'
+    @classmethod
+    def INPUT_TYPES(cls): return {'required':{'model':MODEL,'acceleration':ACCEL,'video':VIDEO,'source_fps':SOURCE_FPS,'num_frames':FRAMES,'width':WIDTH,'height':HEIGHT}}
+    def encode(self,model,acceleration,video,source_fps,num_frames,width,height):
+        if not model['variant'].startswith('editing-'): raise ValueError('Video Encode requires Editing variant')
+        check_size(width,height); frames=normalize_video(video,source_fps,num_frames)
+        out=run_worker(model,acceleration,'encode',video=frames,width=width,height=height,num_frames=len(frames))
+        return out['latent'],len(frames),FPS
+
+def editing_job(model,prompt,width,height,seed,source_fps,num_frames,video=None,audio=None,references=None,source_latent=None):
+    if not model['variant'].startswith('editing-'): raise ValueError('Select an Editing model')
+    check_size(width,height)
+    if (video is None)==(source_latent is None): raise ValueError('Connect exactly one of video or source_latent')
+    if source_latent is not None:
+        p=check_latent(source_latent,'source','editing'); n=p['num_frames']
+        if (width,height)!=(p['width'],p['height']) or num_frames not in (0,n): raise ValueError('Source latent dimensions/frame count must match sampler (num_frames=0 auto)')
+        source_latent={**p,'samples':p['samples'].detach().cpu()}
+    else: video=normalize_video(video,source_fps,num_frames); n=len(video)
+    refs=images_cpu(references) if references is not None else None
+    if refs is not None and len(refs)>2: raise ValueError('Editing supports at most 2 reference images')
+    return dict(prompt=prompt,width=width,height=height,seed=seed,num_frames=n,video=video,source_latent=source_latent,references=refs,audio=audio_cpu(audio))
+
+def avatar_job(model,prompt,width,height,seed,num_frames,first_frame,audio,references=None,timeline_json=''):
+    if not model['variant'].startswith('avatar-'): raise ValueError('Select an Avatar model')
+    check_size(width,height); image=images_cpu(first_frame)
+    if len(image)!=1: raise ValueError('Avatar first_frame must contain exactly one image')
+    audio=audio_cpu(audio); n,duration=avatar_duration(num_frames,audio)
+    refs=images_cpu(references) if references is not None else None
+    if refs is not None and len(refs)>3: raise ValueError('Avatar adapter permits at most 3 reference images')
+    if timeline_json.strip():
+        rows=json.loads(timeline_json)
+        if not isinstance(rows,list) or not rows: raise ValueError('timeline_json must be nonempty array')
+        prompts=[]; ranges=[]; last=0.
+        for row in rows:
+            start,end=map(float,row['time_range']); text=row['prompt']
+            if not isinstance(text,str) or not math.isfinite(start+end) or abs(start-last)>1e-5 or end<=start or end>duration+1e-5: raise ValueError('Timeline must be contiguous, ordered, within duration')
+            prompts.append(text); ranges.append([start,end]); last=end
+        if abs(last-duration)>1e-5: raise ValueError('Timeline must cover whole duration')
+    else: prompts=[prompt]; ranges=[[0.,duration]]
+    return dict(first_frame=image,audio=audio,references=refs,num_frames=n,duration=duration,width=width,height=height,seed=seed,prompts=prompts,time_ranges=ranges)
+
+def output(r,with_latent=False):
+    img=r['images']; result=(img,r['audio'],float(r['fps']),int(len(img)),int(img.shape[2]),int(img.shape[1]))
+    return result+(r['latent'],) if with_latent else result
+
+class EditingSampler:
+    CATEGORY=CATEGORY+'/sampling'; FUNCTION='sample'; RETURN_TYPES=('LATENT','INT','FLOAT'); RETURN_NAMES=('latent','frame_count','fps')
+    DESCRIPTION='Editing backbone 流式采样，输出未 Refiner 的 Vidu latent。视频或源 latent 二选一。'
+    @classmethod
+    def INPUT_TYPES(cls): return {'required':{'model':MODEL,'acceleration':ACCEL,'prompt':PROMPT,'width':WIDTH,'height':HEIGHT,'num_frames':FRAMES,'source_fps':SOURCE_FPS,'seed':SEED},'optional':{'video':VIDEO,'source_latent':SOURCE,'audio':AUDIO,'references':REF}}
+    def sample(self,model,acceleration,**kw):
+        job=editing_job(model,**kw); r=run_worker(model,acceleration,'sample',**job); return r['latent'],job['num_frames'],FPS
+
+class AvatarSampler:
+    CATEGORY=CATEGORY+'/sampling'; FUNCTION='sample'; RETURN_TYPES=('LATENT','INT','FLOAT'); RETURN_NAMES=('latent','frame_count','fps')
+    DESCRIPTION='Avatar 音频驱动 backbone；48通道 latent 另带音频及高分辨率首帧条件。'
+    @classmethod
+    def INPUT_TYPES(cls): return {'required':{'model':MODEL,'acceleration':ACCEL,'first_frame':inp('IMAGE','数字人首帧，必须恰好1张。'),'audio':AUDIO,'prompt':PROMPT,'width':WIDTH,'height':HEIGHT,'num_frames':FRAMES,'seed':SEED},'optional':{'references':REF,'timeline_json':string('','可选分段提示词 JSON，[{"prompt":"...","time_range":[0,2]}]；覆盖完整时长，无缝且不重叠。',True)}}
+    def sample(self,model,acceleration,**kw):
+        job=avatar_job(model,**kw); r=run_worker(model,acceleration,'sample',**job); return r['latent'],job['num_frames'],FPS
+
+OUTPUT_TYPES=('IMAGE','AUDIO','FLOAT','INT','INT','INT')
+OUTPUT_NAMES=('images','audio','fps','frame_count','width','height')
+class ViduDecode:
+    CATEGORY=CATEGORY+'/latent'; FUNCTION='decode'; RETURN_TYPES=OUTPUT_TYPES; RETURN_NAMES=OUTPUT_NAMES
+    DESCRIPTION='官方流式 Refiner + LightVAE 解码；输出实际帧数、宽高、24FPS 与对齐音频。'
+    @classmethod
+    def INPUT_TYPES(cls): return {'required':{'model':MODEL,'acceleration':ACCEL,'latent':GENERATED}}
+    def decode(self,model,acceleration,latent):
+        p=check_latent(latent,'generated',model['variant'].split('-')[0]); return output(run_worker(model,acceleration,'decode',latent=p))
+
+class EditingGenerate(EditingSampler):
+    CATEGORY=CATEGORY+'/generate'; RETURN_TYPES=OUTPUT_TYPES+('LATENT',); RETURN_NAMES=OUTPUT_NAMES+('latent',)
+    DESCRIPTION='Editing 采样+Refiner+LightVAE 一次进程完成；推荐日常使用，减少重复加载。'
+    def sample(self,model,acceleration,**kw): return output(run_worker(model,acceleration,'generate',**editing_job(model,**kw)),True)
+
+class AvatarGenerate(AvatarSampler):
+    CATEGORY=CATEGORY+'/generate'; RETURN_TYPES=OUTPUT_TYPES+('LATENT',); RETURN_NAMES=OUTPUT_NAMES+('latent',)
+    DESCRIPTION='Avatar 采样+Refiner+LightVAE 一次进程完成；音频48kHz双声道，按官方示例前置1帧静音。'
+    def sample(self,model,acceleration,**kw): return output(run_worker(model,acceleration,'generate',**avatar_job(model,**kw)),True)
+
+NODE_CLASS_MAPPINGS={'ViduS3ModelLoader':ViduModelLoader,'ViduS3Acceleration':ViduAcceleration,'ViduS3VideoEncode':ViduVideoEncode,'ViduS3EditingSampler':EditingSampler,'ViduS3AvatarSampler':AvatarSampler,'ViduS3Decode':ViduDecode,'ViduS3EditingGenerate':EditingGenerate,'ViduS3AvatarGenerate':AvatarGenerate}
+NODE_DISPLAY_NAME_MAPPINGS={k:v for k,v in zip(NODE_CLASS_MAPPINGS,['Vidu S3 Model Loader','Vidu S3 Acceleration','Vidu S3 Video Encode','Vidu S3 Editing Sampler','Vidu S3 Avatar Sampler','Vidu S3 Refiner Decode','Vidu S3 Editing Generate','Vidu S3 Avatar Generate'])}
+
+NODE_CLASS_MAPPINGS.update({'ViduS3TextEncoderLoader':ViduTextEncoderLoader,'ViduS3VideoVAELoader':ViduVideoVAELoader,'ViduS3LightVAELoader':ViduLightVAELoader,'ViduS3AudioVAELoader':ViduAudioVAELoader,'ViduS3AudioEncoderLoader':ViduAudioEncoderLoader,'ViduS3RefinerLoader':ViduRefinerLoader})
+NODE_DISPLAY_NAME_MAPPINGS.update({'ViduS3TextEncoderLoader':'Vidu S3 Text Encoder Loader (CLIP)','ViduS3VideoVAELoader':'Vidu S3 Video VAE Loader','ViduS3LightVAELoader':'Vidu S3 Light VAE Loader','ViduS3AudioVAELoader':'Vidu S3 Audio VAE Loader','ViduS3AudioEncoderLoader':'Vidu S3 Audio Encoder Loader','ViduS3RefinerLoader':'Vidu S3 Refiner Loader'})
