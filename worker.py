@@ -53,7 +53,44 @@ def make_pipe(cfg,accel,operation):
         elif role=='wav2vec': kwargs={}
         models.append(ModelConfig(path=path,skip_download=True,**kwargs))
     print(f'[Vidu] {torch.cuda.get_device_name(device)} SM{cap[0]}{cap[1]}; free={free:.2f} GiB budget={budget:.2f} GiB offload={mode}',flush=True)
-    pipe=cls.from_pretrained(torch_dtype=torch.bfloat16,device=str(device),model_configs=models,tokenizer_config=ModelConfig(path=tokenizer,skip_download=True) if tokenizer else None,vram_limit=budget if mode!='none' else None)
+        # T5Gemma Attention compatibility
+    # Only patch the isolated worker process.
+    original_init = None
+
+    if 'text_encoder' in paths:
+        from transformers.models.t5gemma.modeling_t5gemma import T5GemmaEncoderModel
+
+        original_init = T5GemmaEncoderModel.__init__
+
+        def compatible_init(self, config, *args, **kwargs):
+            if getattr(config, "_attn_implementation", None) == "sdpa":
+                if not getattr(type(self), "_supports_sdpa", False):
+                    config._attn_implementation = "eager"
+                    print(
+                        "[Vidu] T5Gemma Attention: sdpa -> eager",
+                        flush=True
+                    )
+
+            return original_init(self, config, *args, **kwargs)
+
+        T5GemmaEncoderModel.__init__ = compatible_init
+
+    try:
+        pipe = cls.from_pretrained(
+            torch_dtype=torch.bfloat16,
+            device=str(device),
+            model_configs=models,
+            tokenizer_config=(
+                ModelConfig(
+                    path=tokenizer,
+                    skip_download=True
+                ) if tokenizer else None
+            ),
+            vram_limit=budget if mode != 'none' else None
+        )
+    finally:
+        if original_init is not None:
+            T5GemmaEncoderModel.__init__ = original_init
     required=[{'refiner':'refiner_dit'}.get(k,k) for k in paths]+(['tokenizer'] if tokenizer else [])
     for k in required:
         if getattr(pipe,k,None) is None: raise RuntimeError(f'Upstream failed to identify component {k}; check weight layout and pinned backend')
